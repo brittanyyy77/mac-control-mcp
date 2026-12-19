@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
-"""Mac Control MCP Server v1.0
-Full macOS computer control via MCP protocol.
-Tools: screenshot, mouse, keyboard, scroll, open app/url, clipboard, windows, drag, shell.
-Deps: Flask + macOS system tools. Optional: brew install cliclick
-"""
 import base64, hmac, json, os, subprocess, tempfile, time
 from flask import Flask, request, jsonify
-from tools import (
-    screenshot, mouse_move, mouse_click, keyboard_type, keyboard_key,
-    scroll, open_app, open_url, clip_read, clip_write,
+from tools import screenshot, mouse_move, mouse_click, keyboard_type
+from tools_extra import (
+    keyboard_key, scroll, open_app, open_url, clip_read, clip_write,
     get_windows, activate_app, get_frontmost, screen_size, drag, run_command
 )
 
@@ -37,7 +32,7 @@ TOOLS = [
     {"name": "mouse_move", "description": "Move mouse to x,y", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}},
     {"name": "mouse_click", "description": "Click mouse (left/right/double)", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string", "enum": ["left", "right", "double"]}, "clicks": {"type": "integer"}}}},
     {"name": "keyboard_type", "description": "Type text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
-    {"name": "keyboard_key", "description": "Press a key or combo (e.g. cmd+c, return, tab)", "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}},
+    {"name": "keyboard_key", "description": "Press a key or combo (cmd+c, return, tab)", "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}},
     {"name": "scroll", "description": "Scroll up or down", "inputSchema": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "amount": {"type": "integer"}}}},
     {"name": "open_app", "description": "Open an application by name", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "open_url", "description": "Open a URL in default browser", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
@@ -74,49 +69,31 @@ def process(d):
         n = p.get("name", "")
         args = p.get("arguments", {})
         try:
-            if n == "screenshot":
-                img = screenshot()
-                return ok_image(rid, img)
-            elif n == "mouse_move":
-                return ok_text(rid, mouse_move(args["x"], args["y"]))
-            elif n == "mouse_click":
-                return ok_text(rid, mouse_click(args.get("x"), args.get("y"), args.get("button", "left"), args.get("clicks", 1)))
-            elif n == "keyboard_type":
-                return ok_text(rid, keyboard_type(args["text"]))
-            elif n == "keyboard_key":
-                return ok_text(rid, keyboard_key(args["key"]))
-            elif n == "scroll":
-                return ok_text(rid, scroll(args.get("direction", "down"), args.get("amount", 3)))
-            elif n == "open_app":
-                return ok_text(rid, open_app(args["name"]))
-            elif n == "open_url":
-                return ok_text(rid, open_url(args["url"]))
-            elif n == "clipboard_read":
-                return ok_text(rid, clip_read())
-            elif n == "clipboard_write":
-                return ok_text(rid, clip_write(args["text"]))
-            elif n == "get_windows":
-                return ok_text(rid, get_windows())
-            elif n == "activate_app":
-                return ok_text(rid, activate_app(args["name"]))
-            elif n == "get_frontmost":
-                return ok_text(rid, get_frontmost())
-            elif n == "screen_size":
-                return ok_text(rid, screen_size())
-            elif n == "drag":
-                return ok_text(rid, drag(args["x1"], args["y1"], args["x2"], args["y2"]))
-            elif n == "run_command":
-                return ok_text(rid, run_command(args["command"]))
-            else:
-                return err_text(rid, f"Unknown tool: {n}")
+            if n == "screenshot": return ok_image(rid, screenshot())
+            elif n == "mouse_move": return ok_text(rid, mouse_move(args["x"], args["y"]))
+            elif n == "mouse_click": return ok_text(rid, mouse_click(args.get("x"), args.get("y"), args.get("button", "left"), args.get("clicks", 1)))
+            elif n == "keyboard_type": return ok_text(rid, keyboard_type(args["text"]))
+            elif n == "keyboard_key": return ok_text(rid, keyboard_key(args["key"]))
+            elif n == "scroll": return ok_text(rid, scroll(args.get("direction", "down"), args.get("amount", 3)))
+            elif n == "open_app": return ok_text(rid, open_app(args["name"]))
+            elif n == "open_url": return ok_text(rid, open_url(args["url"]))
+            elif n == "clipboard_read": return ok_text(rid, clip_read())
+            elif n == "clipboard_write": return ok_text(rid, clip_write(args["text"]))
+            elif n == "get_windows": return ok_text(rid, get_windows())
+            elif n == "activate_app": return ok_text(rid, activate_app(args["name"]))
+            elif n == "get_frontmost": return ok_text(rid, get_frontmost())
+            elif n == "screen_size": return ok_text(rid, screen_size())
+            elif n == "drag": return ok_text(rid, drag(args["x1"], args["y1"], args["x2"], args["y2"]))
+            elif n == "run_command": return ok_text(rid, run_command(args["command"]))
+            else: return err_text(rid, "Unknown tool: {}".format(n))
         except Exception as e:
             return err_text(rid, str(e))
-    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown method: {m}"}}
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown method: {}".format(m)}}
 
 @app.route("/mcp", methods=["POST"])
 def mcp():
-    auth = request.headers.get("Authorization", "")
-    if not hmac.compare_digest(auth, f"Bearer {TOKEN}"):
+    a = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(a, "Bearer {}".format(TOKEN)):
         return jsonify({"error": "unauthorized"}), 401
     d = request.get_json()
     if isinstance(d, list):
@@ -130,7 +107,7 @@ def health():
     return jsonify({"ok": True, "version": "1.0.0"})
 
 if __name__ == "__main__":
-    print(f"Mac Control MCP v1.0 on {HOST}:{PORT}")
-    print(f"  MCP endpoint: http://{HOST}:{PORT}/mcp")
-    print(f"  Tools: {len(TOOLS)}")
+    print("Mac Control MCP v1.0 on {}:{}".format(HOST, PORT))
+    print("  MCP endpoint: http://{}:{}/mcp".format(HOST, PORT))
+    print("  Tools: {}".format(len(TOOLS)))
     app.run(host=HOST, port=PORT)
