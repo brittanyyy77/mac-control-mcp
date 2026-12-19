@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Mac Control MCP Server v1.1 (P0+P1 security rewrite)
+"""Mac Control MCP Server v1.2
 16 tools with permission levels, input validation, real status reporting.
+Default permission: read (least privilege).
+Log sanitization: no sensitive content in logs.
 """
 import base64, hmac, json, os, subprocess, tempfile, time, logging
 from datetime import datetime
@@ -10,6 +12,9 @@ from tools_extra import (
     keyboard_key, scroll, open_app, open_url, clip_read, clip_write,
     get_windows, activate_app, get_frontmost, screen_size, drag, run_command
 )
+
+MAX_REQUEST_SIZE = 1048576
+ALLOWED_ORIGINS = {"http://127.0.0.1", "http://localhost"}
 
 def load_env():
     p = os.path.join(os.path.dirname(__file__), ".env")
@@ -25,7 +30,7 @@ load_env()
 TOKEN = os.environ.get("MAC_CONTROL_TOKEN", "").strip()
 HOST = os.environ.get("MAC_CONTROL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("MAC_CONTROL_PORT", "18780"))
-PERMISSION = os.environ.get("MAC_CONTROL_PERMISSION", "admin").strip().lower()
+PERMISSION = os.environ.get("MAC_CONTROL_PERMISSION", "read").strip().lower()
 if not TOKEN:
     print("Error: MAC_CONTROL_TOKEN must be set in .env")
     exit(1)
@@ -33,14 +38,14 @@ if PERMISSION not in ("read", "write", "admin"):
     print("Warning: invalid permission level, defaulting to read")
     PERMISSION = "read"
 
+log_path = os.path.join(os.path.dirname(__file__), "mac-control.log")
 logging.basicConfig(
-    filename=os.path.join(os.path.dirname(__file__), "mac-control.log"),
-    level=logging.INFO,
-    format="%(asctime)s %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
+    filename=log_path, level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
 )
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_SIZE
 
 TOOL_PERMISSIONS = {
     "screenshot": "read", "get_windows": "read", "get_frontmost": "read",
@@ -56,6 +61,16 @@ PERM_ORDER = {"read": 0, "write": 1, "admin": 2}
 def check_perm(tool_name):
     needed = TOOL_PERMISSIONS.get(tool_name, "admin")
     return PERM_ORDER.get(PERMISSION, 0) >= PERM_ORDER.get(needed, 2)
+
+def check_origin():
+    origin = request.headers.get("Origin", "")
+    if not origin: return True
+    for allowed in ALLOWED_ORIGINS:
+        if origin.startswith(allowed): return True
+    return False
+
+def safe_log(tool, status, elapsed):
+    logging.info("tool=%s status=%s elapsed=%.2fs", tool, status, elapsed)
 
 TOOLS = [
     {"name": "screenshot", "description": "Take a screenshot of the entire screen", "inputSchema": {"type": "object", "properties": {}}},
@@ -85,30 +100,42 @@ def ok_image(rid, data):
 def err_text(rid, text):
     return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": str(text)}], "isError": True}}
 
+def jsonrpc_error(rid, code, message):
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
 def process(d):
-    m = d.get("method", "")
+    if not isinstance(d, dict):
+        return jsonrpc_error(None, -32600, "Invalid request")
+    m = d.get("method")
     rid = d.get("id")
-    p = d.get("params", {})
+    if not m:
+        return jsonrpc_error(rid, -32600, "Missing method")
+    p = d.get("params") or {}
+    if not isinstance(p, dict):
+        return jsonrpc_error(rid, -32602, "Invalid params")
     if m == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mac-control-mcp", "version": "1.1.0"}}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mac-control-mcp", "version": "1.2.0"}}}
     if m == "notifications/initialized":
         return None
     if m == "tools/list":
         return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
     if m == "tools/call":
         n = p.get("name", "")
-        args = p.get("arguments", {})
+        args = p.get("arguments") or {}
+        if not isinstance(args, dict):
+            return err_text(rid, "arguments must be object")
         if not check_perm(n):
-            logging.warning("Permission denied: %s (level=%s)", n, PERMISSION)
+            safe_log(n, "permission_denied", 0)
             return err_text(rid, "Permission denied: {} requires {} level".format(n, TOOL_PERMISSIONS.get(n, "admin")))
         t0 = time.time()
         try:
             if n == "screenshot":
                 img = screenshot()
+                elapsed = time.time() - t0
                 if "error" in img:
-                    logging.error("screenshot: %s", img["error"])
+                    safe_log(n, "error", elapsed)
                     return err_text(rid, img["error"])
-                logging.info("screenshot: ok (%.1fs)", time.time()-t0)
+                safe_log(n, "ok", elapsed)
                 return ok_image(rid, img)
             elif n == "mouse_move": r = mouse_move(args.get("x"), args.get("y"))
             elif n == "mouse_click": r = mouse_click(args.get("x"), args.get("y"), args.get("button", "left"), args.get("clicks", 1))
@@ -127,20 +154,33 @@ def process(d):
             elif n == "run_command": r = run_command(args.get("command"), PERMISSION)
             else:
                 return err_text(rid, "Unknown tool: {}".format(n))
-            logging.info("%s: %s (%.1fs)", n, str(r)[:100], time.time()-t0)
+            elapsed = time.time() - t0
+            status = "ok" if not str(r).startswith(("Error","Failed","Blocked","Invalid","Timed")) else "error"
+            safe_log(n, status, elapsed)
             return ok_text(rid, r)
         except Exception as e:
-            logging.error("%s: exception %s", n, e)
-            return err_text(rid, str(e))
-    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Unknown method: {}".format(m)}}
+            safe_log(n, "exception", time.time() - t0)
+            return err_text(rid, "Internal error")
+    return jsonrpc_error(rid, -32601, "Method not found: {}".format(m))
 
 @app.route("/mcp", methods=["POST"])
 def mcp_endpoint():
+    if not check_origin():
+        logging.warning("Blocked origin: %s", request.headers.get("Origin", ""))
+        return jsonify({"error": "origin not allowed"}), 403
     a = request.headers.get("Authorization", "")
     if not hmac.compare_digest(a, "Bearer {}".format(TOKEN)):
-        logging.warning("Unauthorized request from %s", request.remote_addr)
+        logging.warning("Unauthorized request")
         return jsonify({"error": "unauthorized"}), 401
-    d = request.get_json()
+    ct = request.content_type or ""
+    if "json" not in ct.lower():
+        return jsonify(jsonrpc_error(None, -32700, "Content-Type must be application/json")), 400
+    try:
+        d = request.get_json(force=False)
+    except Exception:
+        return jsonify(jsonrpc_error(None, -32700, "Parse error")), 400
+    if d is None:
+        return jsonify(jsonrpc_error(None, -32700, "Empty or invalid JSON")), 400
     if isinstance(d, list):
         results = [r for x in d for r in (process(x),) if r]
         return jsonify(results)
@@ -149,17 +189,17 @@ def mcp_endpoint():
 
 @app.route("/health", methods=["GET"])
 def health():
-    deps = {"cliclick": subprocess.run(["which","cliclick"], capture_output=True).returncode == 0}
-    return jsonify({"ok": True, "version": "1.1.0", "permission": PERMISSION, "dependencies": deps})
+    cc = subprocess.run(["which","cliclick"], capture_output=True).returncode == 0
+    return jsonify({"ok": True, "version": "1.2.0", "permission": PERMISSION, "cliclick": cc})
 
 if __name__ == "__main__":
-    deps = []
-    if subprocess.run(["which","cliclick"], capture_output=True).returncode == 0:
-        deps.append("cliclick")
-    print("Mac Control MCP v1.1 on {}:{}".format(HOST, PORT))
-    print("  Permission level: {}".format(PERMISSION))
-    print("  Dependencies: {}".format(", ".join(deps) if deps else "none (install cliclick for mouse/keyboard)"))
-    print("  Log: mac-control.log")
+    cc = subprocess.run(["which","cliclick"], capture_output=True).returncode == 0
+    print("Mac Control MCP v1.2 on {}:{}".format(HOST, PORT))
+    print("  Permission: {}".format(PERMISSION))
+    print("  cliclick: {}".format("yes" if cc else "no (brew install cliclick)"))
+    print("  Log: {}".format(log_path))
     print("  MCP: http://{}:{}/mcp".format(HOST, PORT))
     print("  Tools: {}".format(len(TOOLS)))
+    if HOST != "127.0.0.1":
+        print("  WARNING: not bound to localhost")
     app.run(host=HOST, port=PORT)
