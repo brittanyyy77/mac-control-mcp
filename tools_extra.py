@@ -1,22 +1,23 @@
-"""Mac Control MCP - Extra Tools (P0+P1 security rewrite)
+"""Mac Control MCP v1.2 - Extra Tools
 Keyboard key, scroll, open app/url, clipboard, windows, drag, shell command.
 All tools validate inputs, check return codes, report real status.
 """
 import os, re, shlex, subprocess, time
 from tools import (
     osa, has_cliclick, run_cliclick, validate_coord, validate_text,
-    sanitize_app_name, MAX_COORD, MAX_TEXT_LEN, MAX_APP_NAME, MAX_URL_LEN,
-    MAX_CLIP_SIZE, MAX_SCROLL, ALLOWED_CMDS_READ, ALLOWED_CMDS_WRITE,
-    ALLOWED_CMDS_ADMIN, SHELL_TIMEOUT, SHELL_MAX_OUT, SHELL_DANGEROUS
+    sanitize_app_name, validate_key, MAX_COORD, MAX_TEXT_LEN, MAX_APP_NAME,
+    MAX_URL_LEN, MAX_CLIP_SIZE, MAX_SCROLL, VALID_KEYS, VALID_MODS,
+    ALLOWED_CMDS_READ, ALLOWED_CMDS_WRITE, ALLOWED_CMDS_ADMIN,
+    BLOCKED_ARGS, REMOVED_CMDS, SHELL_TIMEOUT, SHELL_MAX_OUT, SHELL_DANGEROUS
 )
 
 Q = chr(34)
+KM = {"return":"return","enter":"return","tab":"tab","escape":"escape","space":"space","delete":"delete","up":"up arrow","down":"down arrow","left":"left arrow","right":"right arrow"}
+CKM = {"return":"kp:return","tab":"kp:tab","escape":"kp:escape","space":"kp:space","delete":"kp:delete","up arrow":"kp:arrow-up","down arrow":"kp:arrow-down","left arrow":"kp:arrow-left","right arrow":"kp:arrow-right"}
 
 def keyboard_key(key):
-    key, err = validate_text(key, 50, "key")
+    key, err = validate_key(key)
     if err: return err
-    km = {"return":"return","enter":"return","tab":"tab","escape":"escape","space":"space","delete":"delete","up":"up arrow","down":"down arrow","left":"left arrow","right":"right arrow"}
-    ckm = {"return":"kp:return","tab":"kp:tab","escape":"kp:escape","space":"kp:space","delete":"kp:delete","up arrow":"kp:arrow-up","down arrow":"kp:arrow-down","left arrow":"kp:arrow-left","right arrow":"kp:arrow-right"}
     if "+" in key:
         parts = key.split("+")
         mods = []
@@ -27,18 +28,17 @@ def keyboard_key(key):
             elif ml in ("ctrl","control"): mods.append("control down")
             elif ml in ("alt","option"): mods.append("option down")
             elif ml == "shift": mods.append("shift down")
-            else: return "Unknown modifier: {}".format(ml)
         ms = ", ".join(mods)
-        mk = km.get(ak.lower(), ak)
+        mk = KM.get(ak.lower(), ak)
         if len(mk) == 1:
             _, stderr, rc = osa("tell application " + Q + "System Events" + Q + " to keystroke " + Q + mk + Q + " using {" + ms + "}")
         else:
             _, stderr, rc = osa("tell application " + Q + "System Events" + Q + " to key code " + mk + " using {" + ms + "}")
         if rc != 0: return "Failed: {}".format(stderr)
     else:
-        mk = km.get(key.lower(), key)
+        mk = KM.get(key.lower(), key)
         if has_cliclick():
-            cc = ckm.get(mk, "kp:{}".format(mk))
+            cc = CKM.get(mk, "kp:{}".format(mk))
             ok, err = run_cliclick([cc])
             if not ok: return "Failed: {}".format(err)
         else:
@@ -72,11 +72,11 @@ def open_app(name):
 
 def open_url(url):
     if not url or len(url) > MAX_URL_LEN: return "Invalid URL"
-    if not url.startswith(("http://", "https://", "file://")): return "URL must start with http(s)://"
+    if not url.startswith(("http://", "https://")): return "URL must start with http:// or https://"
     try:
         r = subprocess.run(["open", url], capture_output=True, text=True, timeout=10)
         if r.returncode != 0: return "Failed to open URL: {}".format(r.stderr.strip())
-        return "Opened {}".format(url)
+        return "Opened URL"
     except subprocess.TimeoutExpired:
         return "Timed out opening URL"
 
@@ -84,7 +84,8 @@ def clip_read():
     try:
         r = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=5)
         if r.returncode != 0: return "Failed to read clipboard"
-        return r.stdout[:MAX_CLIP_SIZE]
+        content = r.stdout[:MAX_CLIP_SIZE]
+        return content if content else "(empty clipboard)"
     except Exception as e:
         return "Error: {}".format(e)
 
@@ -95,7 +96,11 @@ def clip_write(text):
         p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
         p.communicate(text.encode(), timeout=5)
         if p.returncode != 0: return "Failed to write clipboard"
-        return "Clipboard set: {}".format(text[:50])
+        return "Clipboard set ({} chars)".format(len(text))
+    except subprocess.TimeoutExpired:
+        try: p.kill()
+        except Exception: pass
+        return "Clipboard write timed out"
     except Exception as e:
         return "Error: {}".format(e)
 
@@ -146,12 +151,12 @@ def drag(x1, y1, x2, y2):
     if not ok: return "Drag failed: {}".format(err)
     return "Dragged ({},{}) to ({},{})".format(x1, y1, x2, y2)
 
-def cmd_check(command, permission_level="admin"):
+def cmd_check(command, permission_level="read"):
     if not command or not command.strip():
         return False, "Empty command"
     for d in SHELL_DANGEROUS:
         if d in command:
-            return False, "Blocked character: {}".format(d)
+            return False, "Blocked: shell operator in command"
     try:
         parts = shlex.split(command)
     except ValueError as e:
@@ -159,18 +164,26 @@ def cmd_check(command, permission_level="admin"):
     if not parts:
         return False, "Empty command"
     cmd = os.path.basename(parts[0])
-    all_allowed = ALLOWED_CMDS_READ + ALLOWED_CMDS_WRITE + ALLOWED_CMDS_ADMIN
+    if cmd in REMOVED_CMDS:
+        return False, "{} is not allowed (can execute arbitrary code)".format(cmd)
+    all_allowed = ALLOWED_CMDS_READ | ALLOWED_CMDS_WRITE | ALLOWED_CMDS_ADMIN
     if cmd not in all_allowed:
         return False, "Command not allowed: {}".format(cmd)
     if cmd in ALLOWED_CMDS_ADMIN and permission_level != "admin":
-        return False, "Command {} requires admin permission".format(cmd)
+        return False, "{} requires admin permission".format(cmd)
     if cmd in ALLOWED_CMDS_WRITE and permission_level == "read":
-        return False, "Command {} requires write permission".format(cmd)
+        return False, "{} requires write permission".format(cmd)
+    blocked = BLOCKED_ARGS.get(cmd, set())
+    for arg in parts[1:]:
+        if arg in blocked:
+            return False, "Blocked argument for {}: {}".format(cmd, arg)
+        if arg.startswith("-") and any(arg.startswith(b) for b in blocked):
+            return False, "Blocked argument for {}: {}".format(cmd, arg)
     return True, parts
 
-def run_command(command, permission_level="admin"):
+def run_command(command, permission_level="read"):
     ok, result = cmd_check(command, permission_level)
-    if not ok: return "Blocked: {}".format(result)
+    if not ok: return result
     parts = result
     try:
         r = subprocess.run(parts, capture_output=True, text=True, timeout=SHELL_TIMEOUT, cwd=os.path.expanduser("~"))
