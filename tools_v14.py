@@ -104,7 +104,7 @@ def find_text(query):
             import Vision
             from Quartz import CGImageSourceCreateWithURL, CGImageSourceCreateImageAtIndex
             from Quartz import CGImageGetWidth, CGImageGetHeight
-            from Foundation import NSURL
+            from Foundation import NSURL, NSDictionary
         except ImportError:
             return ("Error: pyobjc not installed. Run: "
                     "pip3 install pyobjc-framework-Vision pyobjc-framework-Quartz")
@@ -122,10 +122,15 @@ def find_text(query):
 
         req = Vision.VNRecognizeTextRequest.alloc().init()
         req.setRecognitionLanguages_(["zh-Hans", "zh-Hant", "en"])
-        req.setRecognitionLevel_(1)  # accurate
+        req.setUsesLanguageCorrection_(True)
+        # Use accurate recognition level
+        try:
+            req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        except Exception:
+            req.setRecognitionLevel_(0)  # 0 = accurate in older macOS
 
         handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(
-            cg_image, None
+            cg_image, {}
         )
         success, error = handler.performRequests_error_([req], None)
         if not success:
@@ -135,6 +140,8 @@ def find_text(query):
         if not results:
             return "No text detected on screen"
 
+        # Debug: collect all detected text for troubleshooting
+        all_texts = []
         matches = []
         query_lower = query.lower()
         for obs in results:
@@ -142,6 +149,7 @@ def find_text(query):
             if not candidates:
                 continue
             text = candidates[0].string()
+            all_texts.append(text)
             if query_lower in text.lower():
                 box = obs.boundingBox()
                 # Vision: origin=bottom-left, normalized 0..1
@@ -159,7 +167,11 @@ def find_text(query):
                 })
 
         if not matches:
-            return "Text {} not found on screen".format(query)
+            # Show what WAS detected so we can debug
+            sample = all_texts[:15]
+            return "Text {} not found. OCR detected {} items, sample: {}".format(
+                query, len(all_texts), " | ".join(sample) if sample else "(none)"
+            )
 
         lines = ["Found {} match(es) for {}:".format(len(matches), query)]
         for i, m in enumerate(matches):
