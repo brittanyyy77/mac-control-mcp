@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Mac Control MCP Server v1.2
-16 tools with permission levels, input validation, real status reporting.
+"""Mac Control MCP Server v1.3
+20 tools with permission levels, input validation, real status reporting.
+v1.3: Added Retina-aware click/move/drag, Chinese input via clipboard.
 Default permission: read (least privilege).
-Log sanitization: no sensitive content in logs.
 """
 import base64, hmac, json, os, subprocess, tempfile, time, logging
 from datetime import datetime
@@ -12,6 +12,7 @@ from tools_extra import (
     keyboard_key, scroll, open_app, open_url, clip_read, clip_write,
     get_windows, activate_app, get_frontmost, screen_size, drag, run_command
 )
+from tools_v13 import type_chinese, click_scaled, move_scaled, drag_scaled
 
 MAX_REQUEST_SIZE = 1048576
 ALLOWED_ORIGINS = {"http://127.0.0.1", "http://localhost"}
@@ -53,8 +54,9 @@ TOOL_PERMISSIONS = {
     "mouse_move": "write", "mouse_click": "write", "keyboard_type": "write",
     "keyboard_key": "write", "scroll": "write", "open_app": "write",
     "open_url": "write", "clipboard_write": "write", "activate_app": "write",
-    "drag": "write",
-    "run_command": "admin"
+    "drag": "write", "run_command": "admin",
+    "type_chinese": "write", "click_scaled": "write",
+    "move_scaled": "write", "drag_scaled": "write"
 }
 PERM_ORDER = {"read": 0, "write": 1, "admin": 2}
 
@@ -70,7 +72,6 @@ def check_origin():
     return False
 
 def check_auth():
-    # Accept token from Authorization header (Bearer) or URL query parameter
     auth_header = request.headers.get("Authorization", "")
     if auth_header and hmac.compare_digest(auth_header, "Bearer {}".format(TOKEN)):
         return True
@@ -84,9 +85,13 @@ def safe_log(tool, status, elapsed):
 
 TOOLS = [
     {"name": "screenshot", "description": "Take a screenshot of the entire screen", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "mouse_move", "description": "Move mouse to x,y", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}},
-    {"name": "mouse_click", "description": "Click mouse (left/right/double)", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string", "enum": ["left", "right", "double"]}, "clicks": {"type": "integer"}}}},
-    {"name": "keyboard_type", "description": "Type text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "mouse_move", "description": "Move mouse to logical x,y", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}},
+    {"name": "mouse_click", "description": "Click mouse at logical coords (left/right/double)", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}, "button": {"type": "string", "enum": ["left", "right", "double"]}, "clicks": {"type": "integer"}}}},
+    {"name": "keyboard_type", "description": "Type ASCII text (English only)", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "type_chinese", "description": "Type Chinese/Unicode text via clipboard paste", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "click_scaled", "description": "Click at screenshot pixel coordinates, auto-scaled for Retina. Pass the x,y from screenshot image directly.", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer", "description": "x pixel coordinate from screenshot"}, "y": {"type": "integer", "description": "y pixel coordinate from screenshot"}, "button": {"type": "string", "enum": ["left", "right", "double"]}}, "required": ["x", "y"]}},
+    {"name": "move_scaled", "description": "Move mouse to screenshot pixel coordinates, auto-scaled for Retina", "inputSchema": {"type": "object", "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["x", "y"]}},
+    {"name": "drag_scaled", "description": "Drag between screenshot pixel coordinates, auto-scaled for Retina", "inputSchema": {"type": "object", "properties": {"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"}}, "required": ["x1", "y1", "x2", "y2"]}},
     {"name": "keyboard_key", "description": "Press a key or combo (cmd+c, return, tab)", "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]}},
     {"name": "scroll", "description": "Scroll up or down", "inputSchema": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["up", "down"]}, "amount": {"type": "integer"}}}},
     {"name": "open_app", "description": "Open an application by name", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
@@ -97,7 +102,7 @@ TOOLS = [
     {"name": "activate_app", "description": "Bring an app to front", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "get_frontmost", "description": "Get the frontmost application name", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "screen_size", "description": "Get screen resolution", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "drag", "description": "Drag from (x1,y1) to (x2,y2)", "inputSchema": {"type": "object", "properties": {"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"}}, "required": ["x1", "y1", "x2", "y2"]}},
+    {"name": "drag", "description": "Drag using logical coords (x1,y1) to (x2,y2)", "inputSchema": {"type": "object", "properties": {"x1": {"type": "integer"}, "y1": {"type": "integer"}, "x2": {"type": "integer"}, "y2": {"type": "integer"}}, "required": ["x1", "y1", "x2", "y2"]}},
     {"name": "run_command", "description": "Run a whitelisted shell command (array mode, no shell injection)", "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
 ]
 
@@ -124,7 +129,7 @@ def process(d):
     if not isinstance(p, dict):
         return jsonrpc_error(rid, -32602, "Invalid params")
     if m == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mac-control-mcp", "version": "1.2.0"}}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "mac-control-mcp", "version": "1.3.0"}}}
     if m == "notifications/initialized":
         return None
     if m == "tools/list":
@@ -162,6 +167,10 @@ def process(d):
             elif n == "screen_size": r = screen_size()
             elif n == "drag": r = drag(args.get("x1"), args.get("y1"), args.get("x2"), args.get("y2"))
             elif n == "run_command": r = run_command(args.get("command"), PERMISSION)
+            elif n == "type_chinese": r = type_chinese(args.get("text"))
+            elif n == "click_scaled": r = click_scaled(args.get("x"), args.get("y"), args.get("button", "left"))
+            elif n == "move_scaled": r = move_scaled(args.get("x"), args.get("y"))
+            elif n == "drag_scaled": r = drag_scaled(args.get("x1"), args.get("y1"), args.get("x2"), args.get("y2"))
             else:
                 return err_text(rid, "Unknown tool: {}".format(n))
             elapsed = time.time() - t0
@@ -199,12 +208,14 @@ def mcp_endpoint():
 @app.route("/health", methods=["GET"])
 def health():
     cc = subprocess.run(["which","cliclick"], capture_output=True).returncode == 0
-    return jsonify({"ok": True, "version": "1.2.0", "permission": PERMISSION, "cliclick": cc})
+    return jsonify({"ok": True, "version": "1.3.0", "permission": PERMISSION, "cliclick": cc})
 
 if __name__ == "__main__":
     cc = subprocess.run(["which","cliclick"], capture_output=True).returncode == 0
-    print("Mac Control MCP v1.2 on {}:{}".format(HOST, PORT))
+    from tools_v13 import RETINA_SCALE
+    print("Mac Control MCP v1.3 on {}:{}".format(HOST, PORT))
     print("  Permission: {}".format(PERMISSION))
+    print("  Retina scale: {}x".format(RETINA_SCALE))
     print("  cliclick: {}".format("yes" if cc else "no (brew install cliclick)"))
     print("  Log: {}".format(log_path))
     print("  MCP: http://{}:{}/mcp".format(HOST, PORT))
