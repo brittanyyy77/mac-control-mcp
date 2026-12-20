@@ -69,6 +69,16 @@ def check_origin():
         if origin.startswith(allowed): return True
     return False
 
+def check_auth():
+    # Accept token from Authorization header (Bearer) or URL query parameter
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header and hmac.compare_digest(auth_header, "Bearer {}".format(TOKEN)):
+        return True
+    query_token = request.args.get("token", "")
+    if query_token and hmac.compare_digest(query_token, TOKEN):
+        return True
+    return False
+
 def safe_log(tool, status, elapsed):
     logging.info("tool=%s status=%s elapsed=%.2fs", tool, status, elapsed)
 
@@ -168,8 +178,7 @@ def mcp_endpoint():
     if not check_origin():
         logging.warning("Blocked origin: %s", request.headers.get("Origin", ""))
         return jsonify({"error": "origin not allowed"}), 403
-    a = request.headers.get("Authorization", "")
-    if not hmac.compare_digest(a, "Bearer {}".format(TOKEN)):
+    if not check_auth():
         logging.warning("Unauthorized request")
         return jsonify({"error": "unauthorized"}), 401
     ct = request.content_type or ""
